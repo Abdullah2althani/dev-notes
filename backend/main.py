@@ -1,114 +1,245 @@
-import os
-import requests
 import json
+import logging
+import os
+import secrets
+import time
+from collections import defaultdict, deque
+from itertools import count
+from pathlib import Path
+from typing import Annotated
 
+import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 
-# Initialize FastAPI
-app = FastAPI()
+load_dotenv()
 
-# Allow Angular frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:4200"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+logger = logging.getLogger("dev-notes")
+
+# Docs and the OpenAPI schema are opt-in so they are not exposed by default.
+DOCS_ENABLED = os.getenv("ENABLE_DOCS", "").lower() in ("1", "true", "yes")
+
+app = FastAPI(
+    docs_url="/docs" if DOCS_ENABLED else None,
+    redoc_url="/redoc" if DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if DOCS_ENABLED else None,
 )
 
-# Notes file
-NOTES_FILE = "notes.json"
+# Allowed browser origins, comma separated.
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:4200").split(",")
+    if origin.strip()
+]
 
-def load_notes():
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_TIMEOUT = 60
+
+# Shared secret required on every request. Without it the API (and the
+# OpenRouter credits behind it) is open to anyone who can reach the port.
+API_TOKEN = os.getenv("API_TOKEN")
+
+MAX_NOTES = 500
+MAX_NOTE_LENGTH = 5_000
+MAX_QUESTION_LENGTH = 2_000
+
+# Requests allowed per client IP within RATE_LIMIT_WINDOW on the AI endpoints.
+RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "20"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))
+
+NOTES_FILE = Path(__file__).with_name("notes.json")
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def require_auth(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+) -> None:
+    if not API_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="API_TOKEN is not configured on the server",
+        )
+
+    if credentials is None or not secrets.compare_digest(credentials.credentials, API_TOKEN):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+_request_times: dict[str, deque[float]] = defaultdict(deque)
+
+
+def rate_limit(request: Request) -> None:
+    client = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    times = _request_times[client]
+
+    while times and now - times[0] > RATE_LIMIT_WINDOW:
+        times.popleft()
+
+    if len(times) >= RATE_LIMIT_REQUESTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests",
+        )
+
+    times.append(now)
+
+
+def load_notes() -> list[dict]:
     try:
-
-        with open(NOTES_FILE, "r") as file:
+        with NOTES_FILE.open("r") as file:
             return json.load(file)
-
-    except:
+    except (OSError, ValueError):
+        logger.warning("Could not read %s, starting with no notes", NOTES_FILE.name)
         return []
 
 
-def save_notes(notes_data):
+def save_notes(notes_data: list[dict]) -> None:
+    temp_file = NOTES_FILE.with_suffix(".json.tmp")
 
-    with open(NOTES_FILE, "w") as file:
+    with temp_file.open("w") as file:
         json.dump(notes_data, file, indent=2)
+
+    temp_file.replace(NOTES_FILE)
 
 
 notes = load_notes()
 
-# Note schema
-class Note(BaseModel):
+_id_counter = count(max((note["id"] for note in notes), default=0) + 1)
+
+
+class NoteInput(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_NOTE_LENGTH)
+
+
+class Note(NoteInput):
     id: int
-    text: str
 
 
-# GET all notes
-@app.get("/notes")
-def get_notes():
+class QuestionRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_LENGTH)
+
+
+class StreamRequest(QuestionRequest):
+    notes: list[Note] = Field(default_factory=list, max_length=MAX_NOTES)
+
+
+def openrouter_headers() -> dict[str, str]:
+    if not OPENROUTER_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI features are not configured",
+        )
+
+    return {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+def complete(prompt: str, model: str) -> str:
+    try:
+        response = requests.post(
+            OPENROUTER_URL,
+            headers=openrouter_headers(),
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=OPENROUTER_TIMEOUT,
+        )
+        data = response.json()
+    except (requests.RequestException, ValueError) as error:
+        logger.error("OpenRouter request failed: %s", type(error).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider request failed",
+        ) from error
+
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as error:
+        logger.error("Unexpected OpenRouter response shape (status %s)", response.status_code)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI provider returned an unexpected response",
+        ) from error
+
+
+@app.get("/notes", dependencies=[Depends(require_auth)])
+def get_notes() -> list[dict]:
     return notes
 
 
-# CREATE note
-@app.post("/notes")
-def create_note(note: Note):
+@app.post("/notes", dependencies=[Depends(require_auth)])
+def create_note(note: NoteInput) -> Note:
+    if len(notes) >= MAX_NOTES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Note limit reached",
+        )
 
-    notes.append(note.dict())
+    # The id is assigned server side so a client cannot overwrite another note.
+    created = Note(id=next(_id_counter), text=note.text)
+
+    notes.append(created.model_dump())
 
     save_notes(notes)
 
-    return note
+    return created
 
 
-# DELETE note
-@app.delete("/notes/{note_id}")
-def delete_note(note_id: int):
-
+@app.delete("/notes/{note_id}", dependencies=[Depends(require_auth)])
+def delete_note(note_id: int) -> dict[str, str]:
     global notes
 
-    notes = [
-        note for note in notes
-        if note["id"] != note_id
-    ]
+    remaining = [note for note in notes if note["id"] != note_id]
+
+    if len(remaining) == len(notes):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+
+    notes = remaining
 
     save_notes(notes)
 
-    return {
-        "message": "Note deleted"
-    }
+    return {"message": "Note deleted"}
 
-# UPDATE note
-@app.put("/notes/{note_id}")
-def update_note(note_id: int, updated_note: Note):
 
+@app.put("/notes/{note_id}", dependencies=[Depends(require_auth)])
+def update_note(note_id: int, updated_note: NoteInput) -> Note:
     for index, note in enumerate(notes):
-
         if note["id"] == note_id:
+            saved = Note(id=note_id, text=updated_note.text)
 
-            notes[index] = updated_note.dict()
+            notes[index] = saved.model_dump()
 
             save_notes(notes)
 
-            return updated_note
+            return saved
 
-# // Load environment variables
-load_dotenv()
-OPENROUTER_API_KEY = os.getenv(
-    "OPENROUTER_API_KEY"
-)
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
 
-#  Summarize notes
-@app.post("/summarize")
-def summarize_notes():
 
-    notes_text = "\n".join([
-        note["text"] for note in notes
-    ])
+@app.post("/summarize", dependencies=[Depends(require_auth), Depends(rate_limit)])
+def summarize_notes() -> dict[str, str]:
+    notes_text = "\n".join(note["text"] for note in notes)
 
     prompt = f"""
     Summarize these notes:
@@ -121,53 +252,12 @@ def summarize_notes():
     - action items
     """
 
-    response = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization":
-            f"Bearer {OPENROUTER_API_KEY}",
-
-            "Content-Type":
-            "application/json",
-        },
-        json={
-            "model": "openai/gpt-4o-mini",
-
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-        },
-    )
-
-    data = response.json()
-
-    print(data)
+    return {"result": complete(prompt, "openai/gpt-4o-mini")}
 
 
-    if "choices" not in data:
-        return {
-            "error": data
-        }
-
-    return {
-        "result":
-        data["choices"][0]["message"]["content"]
-    }
-
-class QuestionRequest(BaseModel):
-    question: str
-
-
-# Ask AI
-@app.post("/ask-ai")
-def ask_ai(request: QuestionRequest):
-
-    notes_text = "\n".join([
-        note["text"] for note in notes
-    ])
+@app.post("/ask-ai", dependencies=[Depends(require_auth), Depends(rate_limit)])
+def ask_ai(request: QuestionRequest) -> dict[str, str]:
+    notes_text = "\n".join(note["text"] for note in notes)
 
     prompt = f"""
     Here are the user's notes:
@@ -178,52 +268,12 @@ def ask_ai(request: QuestionRequest):
     {request.question}
     """
 
-    response = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization":
-            f"Bearer {OPENROUTER_API_KEY}",
+    return {"result": complete(prompt, "openai/gpt-4o-mini")}
 
-            "Content-Type":
-            "application/json",
-        },
-        json={
-            "model": "openai/gpt-4o-mini",
 
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-        },
-    )
-
-    data = response.json()
-
-    return {
-        "result":
-        data["choices"][0]["message"]["content"]
-    }
-
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-headers = {
-    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-    "Content-Type": "application/json",
-}
-
-# Ask AI Stream
-@app.post("/ask-stream")
-async def ask_stream(data: dict):
-
-    question = data.get("question", "")
-
-    notes_data = data.get("notes", [])
-
-    notes_text = "\n".join([
-        note["text"] for note in notes_data
-    ])
+@app.post("/ask-stream", dependencies=[Depends(require_auth), Depends(rate_limit)])
+async def ask_stream(request: StreamRequest) -> StreamingResponse:
+    notes_text = "\n".join(note.text for note in request.notes)
 
     prompt = f"""
     Here are the user's notes:
@@ -231,56 +281,50 @@ async def ask_stream(data: dict):
     {notes_text}
 
     User question:
-    {question}
+    {request.question}
     """
 
+    headers = openrouter_headers()
+
     def generate():
+        try:
+            response = requests.post(
+                OPENROUTER_URL,
+                headers=headers,
+                json={
+                    "model": "deepseek/deepseek-chat-v3-0324:free",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": True,
+                },
+                stream=True,
+                timeout=OPENROUTER_TIMEOUT,
+            )
+        except requests.RequestException as error:
+            logger.error("OpenRouter stream failed: %s", type(error).__name__)
+            return
 
-        response = requests.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json={
-                "model": "deepseek/deepseek-chat-v3-0324:free",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                "stream": True
-            },
-            stream=True
-        )
+        with response:
+            for line in response.iter_lines():
+                if not line:
+                    continue
 
-        for line in response.iter_lines():
+                decoded = line.decode("utf-8", errors="replace")
 
-            if line:
+                if not decoded.startswith("data: "):
+                    continue
 
-                decoded = line.decode("utf-8")
+                chunk = decoded[len("data: ") :]
 
-                if decoded.startswith("data: "):
+                if chunk == "[DONE]":
+                    break
 
-                    chunk = decoded.replace("data: ", "")
+                try:
+                    json_data = json.loads(chunk)
+                    content = json_data["choices"][0]["delta"].get("content", "")
+                except (ValueError, KeyError, IndexError, TypeError):
+                    continue
 
-                    if chunk == "[DONE]":
-                        break
+                if content:
+                    yield content
 
-                    try:
-
-                        json_data = json.loads(chunk)
-
-                        content = (
-                            json_data["choices"][0]["delta"]
-                            .get("content", "")
-                        )
-
-                        if content:
-                            yield content
-
-                    except:
-                        pass
-
-    return StreamingResponse(
-        generate(),
-        media_type="text/plain"
-    )
+    return StreamingResponse(generate(), media_type="text/plain")
