@@ -2,6 +2,7 @@ import { Injectable, computed, inject, signal } from "@angular/core";
 import { HttpClient } from "@angular/common/http";
 import { Note } from "../models/note";
 import { ChatMessage } from "../models/chat-message";
+import { apiUrl } from "../core/api";
 
 @Injectable({
   providedIn: "root",
@@ -16,7 +17,7 @@ export class NotesService {
   http = inject(HttpClient);
 
   // Backend API URL
-  apiUrl = "http://127.0.0.1:8000/notes";
+  apiUrl = apiUrl("notes");
 
   // Main notes state
   notes = signal<Note[]>([]);
@@ -157,9 +158,7 @@ export class NotesService {
     this.http.put<Note>(`${this.apiUrl}/${id}`, updatedNote).subscribe((savedNote) => {
       this.notes.update((notes) => notes.map((note) => (note.id === id ? savedNote : note)));
 
-      this.editingNoteId.set(null);
-
-      this.editingText.set("");
+      this.cancelEdit();
     });
   }
 
@@ -168,6 +167,40 @@ export class NotesService {
     this.editingNoteId.set(null);
 
     this.editingText.set("");
+  }
+
+  // Append a message to the chat transcript
+  private addChatMessage(role: ChatMessage["role"], content: string) {
+    this.chatMessages.update((messages) => [...messages, { role, content }]);
+  }
+
+  // Post the user message to an AI endpoint and add the reply to the transcript
+  private askAssistant(
+    path: string,
+    body: unknown,
+    userMessage: string,
+    onError: (message: string) => void,
+    onResult?: (result: string) => void,
+  ) {
+    this.aiLoading.set(true);
+
+    this.addChatMessage("user", userMessage);
+
+    this.http.post<{ result: string }>(apiUrl(path), body).subscribe({
+      next: (response) => {
+        onResult?.(response.result);
+
+        this.addChatMessage("assistant", response.result);
+
+        this.aiLoading.set(false);
+      },
+
+      error: () => {
+        onError("AI request failed");
+
+        this.aiLoading.set(false);
+      },
+    });
   }
 
   // SAVE TO LOCAL STORAGE
@@ -216,41 +249,11 @@ export class NotesService {
 
   // AI SUMMARY NOTES
   summarizeNotes() {
-    this.aiLoading.set(true);
-
     this.aiSummary.set("");
-    this.chatMessages.update((messages) => [
-      ...messages,
 
-      {
-        role: "user",
-        content: "Summarize my notes",
-      },
-    ]);
-
-    this.http
-      .post<{
-        result: string;
-      }>("http://127.0.0.1:8000/summarize", {})
-      .subscribe({
-        next: (response) => {
-          this.chatMessages.update((messages) => [
-            ...messages,
-
-            {
-              role: "assistant",
-              content: response.result,
-            },
-          ]);
-          this.aiLoading.set(false);
-        },
-
-        error: () => {
-          this.aiSummary.set("AI request failed");
-
-          this.aiLoading.set(false);
-        },
-      });
+    this.askAssistant("summarize", {}, "Summarize my notes", (message) =>
+      this.aiSummary.set(message),
+    );
   }
 
   // Ask AI
@@ -259,47 +262,18 @@ export class NotesService {
 
     if (!question) return;
 
-    this.aiLoading.set(true);
-
     this.aiAnswer.set("");
 
-    this.chatMessages.update((messages) => [
-      ...messages,
+    this.askAssistant(
+      "ask-ai",
+      { question },
+      question,
+      (message) => this.aiAnswer.set(message),
+      (result) => {
+        this.aiAnswer.set(result);
 
-      {
-        role: "user",
-        content: question,
+        this.aiQuestion.set("");
       },
-    ]);
-
-    this.http
-      .post<{
-        result: string;
-      }>("http://127.0.0.1:8000/ask-ai", {
-        question,
-      })
-      .subscribe({
-        next: (response) => {
-          this.aiAnswer.set(response.result);
-
-          this.aiQuestion.set("");
-
-          this.chatMessages.update((messages) => [
-            ...messages,
-
-            {
-              role: "assistant",
-              content: response.result,
-            },
-          ]);
-          this.aiLoading.set(false);
-        },
-
-        error: () => {
-          this.aiAnswer.set("AI request failed");
-
-          this.aiLoading.set(false);
-        },
-      });
+    );
   }
 }
