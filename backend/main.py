@@ -1,12 +1,12 @@
-import os
-import requests
 import json
 
-from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from fastapi.responses import StreamingResponse
+
+from openrouter import complete_text, stream_text
+from prompts import question_prompt, summary_prompt
 
 # Initialize FastAPI
 app = FastAPI()
@@ -96,66 +96,11 @@ def update_note(note_id: int, updated_note: Note):
 
             return updated_note
 
-# // Load environment variables
-load_dotenv()
-OPENROUTER_API_KEY = os.getenv(
-    "OPENROUTER_API_KEY"
-)
-
 #  Summarize notes
 @app.post("/summarize")
 def summarize_notes():
 
-    notes_text = "\n".join([
-        note["text"] for note in notes
-    ])
-
-    prompt = f"""
-    Summarize these notes:
-
-    {notes_text}
-
-    Give:
-    - short summary
-    - key ideas
-    - action items
-    """
-
-    response = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization":
-            f"Bearer {OPENROUTER_API_KEY}",
-
-            "Content-Type":
-            "application/json",
-        },
-        json={
-            "model": "openai/gpt-4o-mini",
-
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-        },
-    )
-
-    data = response.json()
-
-    print(data)
-
-
-    if "choices" not in data:
-        return {
-            "error": data
-        }
-
-    return {
-        "result":
-        data["choices"][0]["message"]["content"]
-    }
+    return complete_text(summary_prompt(notes))
 
 class QuestionRequest(BaseModel):
     question: str
@@ -165,53 +110,8 @@ class QuestionRequest(BaseModel):
 @app.post("/ask-ai")
 def ask_ai(request: QuestionRequest):
 
-    notes_text = "\n".join([
-        note["text"] for note in notes
-    ])
+    return complete_text(question_prompt(notes, request.question))
 
-    prompt = f"""
-    Here are the user's notes:
-
-    {notes_text}
-
-    User question:
-    {request.question}
-    """
-
-    response = requests.post(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers={
-            "Authorization":
-            f"Bearer {OPENROUTER_API_KEY}",
-
-            "Content-Type":
-            "application/json",
-        },
-        json={
-            "model": "openai/gpt-4o-mini",
-
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-        },
-    )
-
-    data = response.json()
-
-    return {
-        "result":
-        data["choices"][0]["message"]["content"]
-    }
-
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-headers = {
-    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-    "Content-Type": "application/json",
-}
 
 # Ask AI Stream
 @app.post("/ask-stream")
@@ -221,66 +121,7 @@ async def ask_stream(data: dict):
 
     notes_data = data.get("notes", [])
 
-    notes_text = "\n".join([
-        note["text"] for note in notes_data
-    ])
-
-    prompt = f"""
-    Here are the user's notes:
-
-    {notes_text}
-
-    User question:
-    {question}
-    """
-
-    def generate():
-
-        response = requests.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json={
-                "model": "deepseek/deepseek-chat-v3-0324:free",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                "stream": True
-            },
-            stream=True
-        )
-
-        for line in response.iter_lines():
-
-            if line:
-
-                decoded = line.decode("utf-8")
-
-                if decoded.startswith("data: "):
-
-                    chunk = decoded.replace("data: ", "")
-
-                    if chunk == "[DONE]":
-                        break
-
-                    try:
-
-                        json_data = json.loads(chunk)
-
-                        content = (
-                            json_data["choices"][0]["delta"]
-                            .get("content", "")
-                        )
-
-                        if content:
-                            yield content
-
-                    except:
-                        pass
-
     return StreamingResponse(
-        generate(),
+        stream_text(question_prompt(notes_data, question)),
         media_type="text/plain"
     )
