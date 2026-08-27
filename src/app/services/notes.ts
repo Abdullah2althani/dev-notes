@@ -1,5 +1,5 @@
 import { Injectable, computed, inject, signal } from "@angular/core";
-import { HttpClient } from "@angular/common/http";
+import { HttpClient, HttpErrorResponse } from "@angular/common/http";
 import { Note } from "../models/note";
 import { ChatMessage } from "../models/chat-message";
 
@@ -89,9 +89,17 @@ export class NotesService {
       text: trimmed,
     };
 
+    this.error.set("");
+
     // Create the note on the server
-    this.http.post<Note>(this.apiUrl, newNote).subscribe((createdNote) => {
-      this.notes.update((notes) => [...notes, createdNote]);
+    this.http.post<Note>(this.apiUrl, newNote).subscribe({
+      next: (createdNote) => {
+        this.notes.update((notes) => [...notes, createdNote]);
+      },
+
+      error: (httpError: HttpErrorResponse) => {
+        this.reportError("Could not save the note", httpError);
+      },
     });
   }
 
@@ -104,9 +112,17 @@ export class NotesService {
 
   // DELETE
   deleteNote(id: number) {
+    this.error.set("");
+
     // Delete the note on the server
-    this.http.delete(`${this.apiUrl}/${id}`).subscribe(() => {
-      this.notes.update((notes) => notes.filter((note) => note.id !== id));
+    this.http.delete(`${this.apiUrl}/${id}`).subscribe({
+      next: () => {
+        this.notes.update((notes) => notes.filter((note) => note.id !== id));
+      },
+
+      error: (httpError: HttpErrorResponse) => {
+        this.reportError("Could not delete the note", httpError);
+      },
     });
   }
 
@@ -153,13 +169,22 @@ export class NotesService {
       text: this.editingText(),
     };
 
+    this.error.set("");
+
     // Update the note on the server
-    this.http.put<Note>(`${this.apiUrl}/${id}`, updatedNote).subscribe((savedNote) => {
-      this.notes.update((notes) => notes.map((note) => (note.id === id ? savedNote : note)));
+    this.http.put<Note>(`${this.apiUrl}/${id}`, updatedNote).subscribe({
+      next: (savedNote) => {
+        this.notes.update((notes) => notes.map((note) => (note.id === id ? savedNote : note)));
 
-      this.editingNoteId.set(null);
+        this.editingNoteId.set(null);
 
-      this.editingText.set("");
+        this.editingText.set("");
+      },
+
+      error: (httpError: HttpErrorResponse) => {
+        // Stay in edit mode so the unsaved text is not lost.
+        this.reportError("Could not save your changes", httpError);
+      },
     });
   }
 
@@ -206,8 +231,8 @@ export class NotesService {
         this.loading.set(false);
       },
 
-      error: () => {
-        this.error.set("Could not load notes");
+      error: (httpError: HttpErrorResponse) => {
+        this.reportError("Could not load notes", httpError);
 
         this.loading.set(false);
       },
@@ -245,10 +270,8 @@ export class NotesService {
           this.aiLoading.set(false);
         },
 
-        error: () => {
-          this.aiSummary.set("AI request failed");
-
-          this.aiLoading.set(false);
+        error: (httpError: HttpErrorResponse) => {
+          this.reportAiError("Could not summarize your notes", httpError);
         },
       });
   }
@@ -295,11 +318,51 @@ export class NotesService {
           this.aiLoading.set(false);
         },
 
-        error: () => {
-          this.aiAnswer.set("AI request failed");
-
-          this.aiLoading.set(false);
+        error: (httpError: HttpErrorResponse) => {
+          this.reportAiError("Could not answer your question", httpError);
         },
       });
+  }
+
+  // Build a message that keeps the reason the request failed
+  private describeError(fallback: string, httpError: HttpErrorResponse) {
+    const detail = httpError.error?.detail;
+
+    if (typeof detail === "string" && detail) {
+      return `${fallback}: ${detail}`;
+    }
+
+    if (httpError.status === 0) {
+      return `${fallback}: the backend is unreachable`;
+    }
+
+    return `${fallback} (status ${httpError.status})`;
+  }
+
+  private reportError(fallback: string, httpError: HttpErrorResponse) {
+    console.error(fallback, httpError);
+
+    this.error.set(this.describeError(fallback, httpError));
+  }
+
+  private reportAiError(fallback: string, httpError: HttpErrorResponse) {
+    const message = this.describeError(fallback, httpError);
+
+    console.error(fallback, httpError);
+
+    this.aiSummary.set("");
+
+    this.aiAnswer.set(message);
+
+    this.chatMessages.update((messages) => [
+      ...messages,
+
+      {
+        role: "assistant",
+        content: message,
+      },
+    ]);
+
+    this.aiLoading.set(false);
   }
 }
